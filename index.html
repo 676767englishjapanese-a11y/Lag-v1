@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vsbm — hell edition</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #hud{position:fixed;left:12px;top:10px;font:11px/1.5 ui-monospace,Menlo,monospace;
+       color:#9fe6c8;text-shadow:0 0 6px #000;pointer-events:none;z-index:5}
+  #hud .w{color:#ff6b6b;display:none}
+  #panel{position:fixed;left:12px;bottom:12px;width:344px;z-index:6;
+         background:rgba(10,12,18,.88);border:1px solid #374151;border-radius:6px;
+         padding:12px;font:11px/1.6 ui-monospace,Menlo,monospace;color:#cbd5e1}
+  #panel label{display:block;margin-bottom:9px}
+  #panel input[type=range]{width:100%}
+  #panel .num{float:right;color:#9fe6c8}
+  #panel .row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  #panel button{background:#1f2937;color:#e5e7eb;border:1px solid #374151;border-radius:4px;
+                padding:5px 10px;font:inherit;cursor:pointer}
+  #panel button.hot{background:#b91c1c;color:#fff;border-color:#ef4444}
+  #panel button.ok{background:#0f766e;color:#d1fae5;border-color:#14b8a6}
+  #panel .chk{display:flex;gap:6px;align-items:center;cursor:pointer;margin-bottom:6px}
+  #err{position:fixed;right:12px;bottom:12px;max-width:420px;white-space:pre-wrap;
+       border:1px solid #ef4444;border-radius:6px;padding:10px;color:#fca5a5;
+       font:11px ui-monospace,monospace;display:none;z-index:9}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="hud">
+  <div>VOLUME SHADER <span style="color:#f5a3c0">/ HELL EDITION</span></div>
+  <div id="fps">fps -- | -- ms | -- px</div>
+  <div id="pow" style="color:#f5a3c0">破壊力 --</div>
+  <div class="w" id="warn">処理落ち中 — 1フレームが重すぎます</div>
+  <div style="color:#6b7280">space:停止 1-4:プリセット h:パネル</div>
+</div>
+
+<div id="panel">
+  <label>反復数 <span class="num" id="v_iters">14</span>
+    <input id="iters" type="range" min="4" max="32" step="1" value="14"></label>
+  <label>マーチ歩数 <span class="num" id="v_steps">260</span>
+    <input id="steps" type="range" min="32" max="512" step="8" value="260"></label>
+  <label>スーパーサンプリング <span class="num" id="v_ss">2</span>
+    <input id="ss" type="range" min="1" max="6" step="1" value="2"></label>
+  <label>解像度スケール <span class="num" id="v_res">1.40</span>
+    <input id="res" type="range" min="0.5" max="2.5" step="0.05" value="1.4"></label>
+  <label>追加CPU負荷 <span class="num" id="v_burn">120万</span>
+    <input id="burn" type="range" min="0" max="4000000" step="100000" value="1200000"></label>
+
+  <label class="chk"><input id="ca" type="checkbox" checked> 色収差 (3倍のコスト)</label>
+  <label class="chk"><input id="post" type="checkbox" checked> ポストFX (グレイン/ビネット)</label>
+
+  <div class="row">
+    <button data-p="light">軽い</button>
+    <button data-p="mid">標準</button>
+    <button data-p="heavy">重い</button>
+    <button data-p="hell" class="hot">地獄</button>
+    <button id="pause">停止</button>
+  </div>
+  <div class="row">
+    <button id="apply" class="ok">適用</button>
+    <button id="cancel">取消</button>
+  </div>
+</div>
+
+<div id="err"></div>
+
+<script>
+(function(){
+  'use strict';
+  const cv  = document.getElementById('cv');
+  const err = document.getElementById('err');
+  const gl  = cv.getContext('webgl2', {antialias:false, alpha:false, depth:false,
+                                       powerPreference:'high-performance'});
+  if(!gl){ err.style.display='block'; err.textContent='WebGL2 が使えません。'; return; }
+
+  const VS = `#version 300 es
+  void main(){
+    vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2));
+    gl_Position = vec4(p*2.0-1.0, 0.0, 1.0);
+  }`;
+
+  const FS = `#version 300 es
+  precision highp float;
+  out vec4 outColor;
+
+  uniform vec2  u_res;
+  uniform float u_time;
+  uniform int   u_steps;
+  uniform int   u_iters;
+  uniform int   u_ss;
+  uniform float u_ca;
+  uniform float u_post;
+
+  const int MAX_STEPS = 512;
+  const int MAX_ITERS = 32;
+  const int MAX_SS    = 6;
+
+  float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+
+  float map(vec3 p, out float trap){
+    float s = 1.0;
+    trap = 1e9;
+    vec3 q = p;
+    for(int i=0;i<MAX_ITERS;i++){
+      if(i>=u_iters) break;
+      q = -1.0 + 2.0*fract(0.5*q + 0.5);
+      float r2 = dot(q,q);
+      float k = 1.0/r2;
+      q *= k;
+      s *= k;
+      trap = min(trap, length(q)/s);
+    }
+    return 0.25*abs(q.y)/s;
+  }
+
+  vec3 normalAt(vec3 p){
+    vec2 e = vec2(0.0009, 0.0);
+    float t0;
+    float a = map(p+e.xyy, t0);
+    float b = map(p-e.xyy, t0);
+    float c = map(p+e.yxy, t0);
+    float d = map(p-e.yxy, t0);
+    float f = map(p+e.yyx, t0);
+    float g = map(p-e.yyx, t0);
+    return normalize(vec3(a-b, c-d, f-g));
+  }
+
+  float softShadow(vec3 ro, vec3 rd){
+    float res = 1.0;
+    float t = 0.01;
+    float t0;
+    for(int i=0;i<48;i++){
+      float d = map(ro + rd*t, t0);
+      res = min(res, 9.0*d/t);
+      t += clamp(d, 0.0025, 0.14);
+      if(res < 0.008 || t > 7.0) break;
+    }
+    return clamp(res, 0.0, 1.0);
+  }
+
+  float ao(vec3 p, vec3 n){
+    float occ = 0.0;
+    float sca = 1.0;
+    float t0;
+    for(int i=1;i<=5;i++){
+      float h = 0.012 + 0.07*float(i);
+      float d = map(p + n*h, t0);
+      occ += (h - d)*sca;
+      sca *= 0.72;
+    }
+    return clamp(1.0 - 2.2*occ, 0.0, 1.0);
+  }
+
+  vec3 palette(float t){
+    t = fract(t);
+    return 0.55 + 0.45*cos(6.28318*(vec3(0.00,0.36,0.72) + t*1.35 + 0.12));
+  }
+
+  vec3 trace(vec3 ro, vec3 rd){
+    vec3 acc = vec3(0.0);
+    float t = 0.02;
+    float trap = 0.0;
+    bool hit = false;
+
+    for(int i=0;i<MAX_STEPS;i++){
+      if(i>=u_steps) break;
+      vec3 p = ro + rd*t;
+      float tr;
+      float d = map(p, tr);
+      float fade = exp(-t*0.20);
+      acc += vec3(0.95,0.42,0.62) * (0.0055/(0.10 + tr*tr*5.0)) * fade;
+      acc += vec3(0.25,0.55,0.95) * (0.0022/(0.10 + d*d*4000.0)) * fade;
+      if(d < 0.0009*t){ hit = true; trap = tr; break; }
+      t += max(d*0.78, 0.0018);
+      if(t > 26.0) break;
+    }
+
+    vec3 col = acc;
+
+    if(hit){
+      vec3 p = ro + rd*t;
+      vec3 n = normalAt(p);
+      vec3 L = normalize(vec3(0.55, 0.85, 0.35));
+      float dif  = clamp(dot(n, L), 0.0, 1.0);
+      float sh   = softShadow(p + n*0.0025, L);
+      float oc   = ao(p, n);
+      float fres = pow(1.0 - clamp(dot(n, -rd), 0.0, 1.0), 3.0);
+      vec3 base  = palette(log(1.0 + trap*26.0)*0.42 + t*0.02);
+      vec3 lit   = base * (0.22*oc + 1.85*dif*sh) + base*fres*0.55
+                 + vec3(0.5,0.75,1.0)*fres*0.22;
+      col = lit + acc*0.65;
+    }
+
+    col += vec3(0.016,0.020,0.038);
+    return col;
+  }
+
+  void main(){
+    float ang = u_time*0.11;
+    vec3 ro  = vec3(cos(ang)*3.25, 0.72 + 0.42*sin(u_time*0.19), sin(ang)*3.25);
+    vec3 fwd = normalize(-ro);
+    vec3 right = normalize(cross(fwd, vec3(0.0,1.0,0.0)));
+    vec3 up = cross(right, fwd);
+
+    float ss = float(u_ss);
+    vec3 col = vec3(0.0);
+
+    for(int j=0;j<MAX_SS;j++){
+      if(j>=u_ss) break;
+      float fi = float(j);
+      float a  = fi*2.399963;
+      vec2 off = vec2(cos(a), sin(a)) * sqrt((fi+0.5)/ss) * 0.72;
+
+      vec2 uv = ((gl_FragCoord.xy + off)/u_res)*2.0 - 1.0;
+      uv.x *= u_res.x/u_res.y;
+
+      vec3 dR = normalize(fwd*1.55 + right*uv.x*(1.0+u_ca) + up*uv.y*(1.0+u_ca));
+      vec3 dG = normalize(fwd*1.55 + right*uv.x + up*uv.y);
+      vec3 dB = normalize(fwd*1.55 + right*uv.x*(1.0-u_ca) + up*uv.y*(1.0-u_ca));
+
+      col.r += trace(ro, dR).r;
+      col.g += trace(ro, dG).g;
+      col.b += trace(ro, dB).b;
+    }
+    col /= ss;
+
+    col = col/(1.0 + col);
+    col = pow(col, vec3(0.4545));
+
+    vec2 vc = gl_FragCoord.xy/u_res - 0.5;
+    col *= 1.0 - u_post*dot(vc,vc)*0.95;
+    col += (hash(gl_FragCoord.xy + u_time) - 0.5) * 0.038 * u_post;
+
+    outColor = vec4(col, 1.0);
+  }`;
+
+  function compile(type, src){
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)){
+      err.style.display='block';
+      err.textContent = 'シェーダのコンパイルに失敗:\n' + gl.getShaderInfoLog(s);
+      return null;
+    }
+    return s;
+  }
+
+  const prog = gl.createProgram();
+  const vs = compile(gl.VERTEX_SHADER, VS);
+  const fs = compile(gl.FRAGMENT_SHADER, FS);
+  if(!vs || !fs) return;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog, gl.LINK_STATUS)){
+    err.style.display='block';
+    err.textContent = 'リンク失敗:\n' + gl.getProgramInfoLog(prog);
+    return;
+  }
+  gl.useProgram(prog);
+  gl.bindVertexArray(gl.createVertexArray());
+
+  const U = {
+    res:   gl.getUniformLocation(prog,'u_res'),
+    time:  gl.getUniformLocation(prog,'u_time'),
+    steps: gl.getUniformLocation(prog,'u_steps'),
+    iters: gl.getUniformLocation(prog,'u_iters'),
+    ss:    gl.getUniformLocation(prog,'u_ss'),
+    ca:    gl.getUniformLocation(prog,'u_ca'),
+    post:  gl.getUniformLocation(prog,'u_post')
+  };
+
+  const PRESETS = {
+    light: {iters:8,  steps:90,  ss:1, res:0.6,  burn:0,       ca:false, post:true},
+    mid:   {iters:12, steps:180, ss:2, res:1.0,  burn:200000,  ca:false, post:true},
+    heavy: {iters:14, steps:260, ss:2, res:1.4,  burn:1200000, ca:true,  post:true},
+    hell:  {iters:24, steps:512, ss:6, res:2.0,  burn:3200000, ca:true,  post:true}
+  };
+
+  const KEY = 'vsbm_hell_state_v1';
+  const S = Object.assign({}, PRESETS.heavy);
+  const el = id => document.getElementById(id);
+  const KEYS = ['iters','steps','ss','res','burn'];
+  const OUT = {iters:'v_iters', steps:'v_steps', ss:'v_ss', res:'v_res', burn:'v_burn'};
+
+  let paused = false, ms = 16, fps = 0, last = performance.now(), t0 = performance.now(), hudTick = 0;
+
+  const fmtBurn = n => n === 0 ? 'なし' : (n/10000).toFixed(0) + '万';
+
+  function sync(){
+    KEYS.forEach(k => {
+      el(k).value = S[k];
+      el(OUT[k]).textContent = k === 'res' ? Number(S[k]).toFixed(2)
+                             : k === 'burn' ? fmtBurn(S[k]) : S[k];
+    });
+    el('ca').checked = S.ca;
+    el('post').checked = S.post;
+  }
+
+  function resize(){
+    let w = Math.round(innerWidth  * S.res);
+    let h = Math.round(innerHeight * S.res);
+    const cap = 3.2e6;
+    if(w*h > cap){ const k = Math.sqrt(cap/(w*h)); w = Math.max(2, Math.round(w*k)); h = Math.max(2, Math.round(h*k)); }
+    if(cv.width !== w || cv.height !== h){ cv.width = w; cv.height = h; }
+    gl.viewport(0, 0, w, h);
+  }
+
+  function burn(n){
+    let s = 0.0;
+    for(let i=0;i<n;i++) s += Math.sin(i*0.0011)*Math.cos(i*0.0017);
+    return s;
+  }
+
+  function frame(now){
+    const dt = now - last;
+    last = now;
+    ms  = ms*0.85  + dt*0.15;
+    fps = fps*0.85 + (1000/Math.max(dt, 0.001))*0.15;
+
+    if(!paused){
+      resize();
+      gl.uniform2f(U.res, cv.width, cv.height);
+      gl.uniform1f(U.time, (now - t0)/1000);
+      gl.uniform1i(U.steps, S.steps);
+      gl.uniform1i(U.iters, S.iters);
+      gl.uniform1i(U.ss, S.ss);
+      gl.uniform1f(U.ca, S.ca ? 0.0026 : 0.0);
+      gl.uniform1f(U.post, S.post ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.finish();
+      if(S.burn > 0) burn(S.burn);
+    }
+
+    if(now - hudTick > 260){
+      hudTick = now;
+      el('fps').textContent = 'fps ' + fps.toFixed(1) + ' | ' + ms.toFixed(1) + ' ms | '
+                            + cv.width + 'x' + cv.height;
+      const rays = S.ss * (S.ca ? 3 : 1);
+      el('pow').textContent = '破壊力 ' + ((S.steps*S.iters*rays*cv.width*cv.height)/1e6).toFixed(1)
+                            + ' | 光線 ' + rays + '/px | 歩数 ' + S.steps;
+      el('warn').style.display = ms > 120 ? 'block' : 'none';
+    }
+    requestAnimationFrame(frame);
+  }
+
+  KEYS.forEach(k => el(k).addEventListener('input', e => {
+    S[k] = parseFloat(e.target.value);
+    el(OUT[k]).textContent = k === 'res' ? Number(S[k]).toFixed(2)
+                           : k === 'burn' ? fmtBurn(S[k]) : S[k];
+  }));
+
+  el('ca').addEventListener('change', e => S.ca = e.target.checked);
+  el('post').addEventListener('change', e => S.post = e.target.checked);
+
+  document.querySelectorAll('[data-p]').forEach(b => b.addEventListener('click', () => {
+    Object.assign(S, PRESETS[b.dataset.p]);
+    sync();
+  }));
+
+  el('pause').addEventListener('click', () => {
+    paused = !paused;
+    el('pause').textContent = paused ? '再開' : '停止';
+  });
+
+  el('apply').addEventListener('click', () => {
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(_){}
+    el('apply').textContent = '保存済';
+    setTimeout(() => el('apply').textContent = '適用', 900);
+  });
+
+  el('cancel').addEventListener('click', () => {
+    let r = null;
+    try { const raw = localStorage.getItem(KEY); if(raw) r = JSON.parse(raw); } catch(_){}
+    Object.assign(S, r || PRESETS.heavy);
+    sync();
+  });
+
+  addEventListener('keydown', e => {
+    if(e.code === 'Space'){ e.preventDefault(); el('pause').click(); }
+    if(e.key === 'h') el('panel').classList.toggle('hidden');
+    const map = {'1':'light','2':'mid','3':'heavy','4':'hell'};
+    if(map[e.key]){ Object.assign(S, PRESETS[map[e.key]]); sync(); }
+  });
+
+  addEventListener('resize', resize);
+  cv.addEventListener('webglcontextlost', e => e.preventDefault());
+  cv.addEventListener('webglcontextrestored', () => location.reload());
+
+  try {
+    const raw = localStorage.getItem(KEY);
+    if(raw) Object.assign(S, JSON.parse(raw));
+  } catch(_){}
+
+  sync();
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
